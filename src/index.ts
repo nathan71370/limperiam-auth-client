@@ -17,6 +17,16 @@ export type SessionPayload = {
   email: string;
   pseudo: string;
   isAdmin: boolean;
+  /**
+   * Chemin **relatif** de la photo de profil (`/avatars/7.jpg`), ou `null`.
+   *
+   * Volontairement pas résolu en URL absolue ici, contrairement à `iconUrl`
+   * dans `fetchApps` : `fetchSession` n'a besoin que d'`AUTH_INTERNAL_URL`,
+   * et lui imposer `AUTH_PUBLIC_URL` casserait toutes les applications qui
+   * ne déclarent aujourd'hui que la première. Passe-le à `avatarUrl()` au
+   * moment de l'afficher.
+   */
+  avatarPath: string | null;
   groups: string[];
   apps: string[];
 };
@@ -73,7 +83,10 @@ async function callAuth(
   path: string,
   token: string,
   timeoutMs?: number,
-  write?: { method: 'PATCH'; body: unknown },
+  write?:
+    | { method: 'PATCH'; body: unknown }
+    | { method: 'PUT'; bytes: Uint8Array; contentType: string }
+    | { method: 'DELETE' },
 ): Promise<Response> {
   const controller = new AbortController();
   // Sans délai d'attente, une panne réseau silencieuse (paquets avalés plutôt
@@ -81,12 +94,26 @@ async function callAuth(
   // de l'agent HTTP, qui se compte en minutes.
   const timer = setTimeout(() => controller.abort(), timeoutMs ?? DEFAULT_TIMEOUT_MS);
   try {
+    const cookie = { cookie: `${SESSION_COOKIE}=${token}` };
+    const headers =
+      write?.method === 'PATCH'
+        ? { ...cookie, 'content-type': 'application/json' }
+        : write?.method === 'PUT'
+          ? { ...cookie, 'content-type': write.contentType }
+          : cookie;
+
     return await fetch(`${base}${path}`, {
       method: write?.method ?? 'GET',
-      headers: write
-        ? { cookie: `${SESSION_COOKIE}=${token}`, 'content-type': 'application/json' }
-        : { cookie: `${SESSION_COOKIE}=${token}` },
-      body: write ? JSON.stringify(write.body) : undefined,
+      headers,
+      body:
+        write?.method === 'PATCH'
+          ? JSON.stringify(write.body)
+          : write?.method === 'PUT'
+            // Enveloppé dans un Blob : `BodyInit` n'accepte pas un
+            // `Uint8Array<ArrayBufferLike>`, que rend tout buffer dont
+            // l'origine exacte est inconnue du typeur.
+            ? new Blob([write.bytes as BlobPart])
+            : undefined,
       signal: controller.signal,
       cache: 'no-store',
     });
@@ -172,7 +199,12 @@ export async function fetchGroups(
   }
 }
 
-export type Member = { userId: number; pseudo: string };
+export type Member = {
+  userId: number;
+  pseudo: string;
+  /** Relatif, comme celui de `SessionPayload` : à passer à `avatarUrl()`. */
+  avatarPath: string | null;
+};
 
 /**
  * Membres d'une application (sans email), pour les applications dont les
@@ -331,6 +363,102 @@ export async function updatePseudo(
     throw new AuthUnavailableError(new Error('Réponse sans pseudo'));
   }
   return { ok: true, pseudo: body.pseudo };
+}
+
+/**
+ * Résout un chemin d'avatar en URL absolue vers le service.
+ *
+ * Séparée de `fetchSession` pour que celle-ci reste utilisable avec la seule
+ * `AUTH_INTERNAL_URL` : seules les applications qui affichent des photos ont
+ * besoin de connaître l'adresse publique du service.
+ *
+ * L'image est servie par une route qui exige une session ; le cookie
+ * `lim_session` part tout seul depuis une balise `<img>`, le domaine étant
+ * commun à toutes les applications.
+ */
+export function avatarUrl(
+  avatarPath: string | null | undefined,
+  publicUrl?: string,
+): string | null {
+  if (!avatarPath) return null;
+  return `${publicBase(publicUrl)}${avatarPath}`;
+}
+
+export type AvatarUpdate =
+  | { ok: true; avatarPath: string | null }
+  | { ok: false; error: string };
+
+/**
+ * Remplace la photo de la personne à qui appartient le jeton — la sienne
+ * seulement, le service tire l'identité de la session.
+ *
+ * `bytes` est l'image déjà recadrée : le service refuse ce qui n'est pas un
+ * PNG, un JPEG ou un WebP, et tranche sur le contenu, pas sur le type
+ * annoncé. À appeler depuis le **serveur** de l'application, comme
+ * `updatePseudo`.
+ */
+export async function updateAvatar(
+  token: string | null | undefined,
+  bytes: Uint8Array,
+  contentType: string,
+  opts?: { authUrl?: string; timeoutMs?: number },
+): Promise<AvatarUpdate> {
+  if (!token) return { ok: false, error: 'NOT_AUTHENTICATED' };
+
+  // Hors du try : voir le commentaire de `callAuth`.
+  const base = internalUrl(opts?.authUrl);
+
+  let res: Response;
+  try {
+    res = await callAuth(base, '/api/me/avatar', token, opts?.timeoutMs, {
+      method: 'PUT',
+      bytes,
+      contentType,
+    });
+  } catch (err) {
+    throw new AuthUnavailableError(err);
+  }
+
+  return readAvatarResponse(res);
+}
+
+/** Retire sa photo et revient aux initiales. */
+export async function removeAvatar(
+  token: string | null | undefined,
+  opts?: { authUrl?: string; timeoutMs?: number },
+): Promise<AvatarUpdate> {
+  if (!token) return { ok: false, error: 'NOT_AUTHENTICATED' };
+
+  const base = internalUrl(opts?.authUrl);
+
+  let res: Response;
+  try {
+    res = await callAuth(base, '/api/me/avatar', token, opts?.timeoutMs, { method: 'DELETE' });
+  } catch (err) {
+    throw new AuthUnavailableError(err);
+  }
+
+  return readAvatarResponse(res);
+}
+
+async function readAvatarResponse(res: Response): Promise<AvatarUpdate> {
+  if (res.status === 401) return { ok: false, error: 'NOT_AUTHENTICATED' };
+  // 413 et 422 sont des refus à afficher ; tout le reste est une panne.
+  if (res.status !== 200 && res.status !== 413 && res.status !== 422) {
+    throw new AuthUnavailableError(new Error(`HTTP ${res.status}`));
+  }
+
+  let body: { avatarPath?: unknown; error?: unknown };
+  try {
+    body = (await res.json()) as typeof body;
+  } catch (err) {
+    throw new AuthUnavailableError(err);
+  }
+
+  if (res.status !== 200) {
+    return { ok: false, error: typeof body.error === 'string' ? body.error : 'Photo refusée.' };
+  }
+  return { ok: true, avatarPath: typeof body.avatarPath === 'string' ? body.avatarPath : null };
 }
 
 /** URL de la page de connexion, avec la destination de retour. */

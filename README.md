@@ -26,13 +26,15 @@ type SessionPayload = {
   email: string;
   pseudo: string;
   isAdmin: boolean;
+  /** Chemin relatif (`/avatars/7.jpg`) ou null — à passer à `avatarUrl()`. */
+  avatarPath: string | null;
   groups: string[];
   apps: string[];
 };
 
 type GroupRow = { slug: string; name: string };
 
-type Member = { userId: number; pseudo: string };
+type Member = { userId: number; pseudo: string; avatarPath: string | null };
 
 type AppRow = {
   slug: string;
@@ -79,6 +81,25 @@ function updatePseudo(
   opts?: { authUrl?: string; timeoutMs?: number },
 ): Promise<PseudoUpdate>;
 
+function avatarUrl(
+  avatarPath: string | null | undefined,
+  publicUrl?: string,
+): string | null;
+
+type AvatarUpdate = { ok: true; avatarPath: string | null } | { ok: false; error: string };
+
+function updateAvatar(
+  token: string | null | undefined,
+  bytes: Uint8Array,
+  contentType: string,
+  opts?: { authUrl?: string; timeoutMs?: number },
+): Promise<AvatarUpdate>;
+
+function removeAvatar(
+  token: string | null | undefined,
+  opts?: { authUrl?: string; timeoutMs?: number },
+): Promise<AvatarUpdate>;
+
 function loginUrl(next: string, publicUrl?: string): string;
 
 function logoutUrl(publicUrl?: string): string;
@@ -120,6 +141,21 @@ function logoutUrl(publicUrl?: string): string;
   ou `NOT_AUTHENTICATED` ; `AuthUnavailableError` est levée quand le service
   n'a pas répondu correctement, et qu'on ne sait donc pas si le changement a
   eu lieu.
+- `avatarPath` n'est **pas** résolu en URL absolue par `fetchSession`, à la
+  différence d'`iconUrl` dans `fetchApps`. La raison est un refus de casser
+  l'existant : `fetchSession` ne réclame aujourd'hui qu'`AUTH_INTERNAL_URL`, et
+  toutes les applications déjà branchées ne déclarent que celle-là. Exiger
+  `AUTH_PUBLIC_URL` pour lire une session les ferait toutes tomber sur une
+  erreur de configuration. `avatarUrl()` fait la résolution au moment de
+  l'affichage, et n'est donc réclamée que par les applications qui montrent
+  des visages.
+- `updateAvatar` / `removeAvatar` changent la photo de la personne à qui
+  appartient le jeton, la sienne seulement. Mêmes règles qu'`updatePseudo` :
+  à appeler depuis le serveur de l'application, `{ ok: false, error }` est un
+  refus à afficher tel quel (photo trop lourde, format non reconnu), et
+  `AuthUnavailableError` quand on ne sait pas si le changement a eu lieu. Les
+  octets sont l'image **déjà recadrée** : le service tranche sur le contenu,
+  jamais sur le type annoncé, et n'accepte que PNG, JPEG et WebP.
 - `loginUrl` / `logoutUrl` construisent les URL publiques de connexion et de
   déconnexion. `logoutUrl` doit être utilisée en **POST** : la route refuse
   volontairement le GET, pour qu'une balise `<img>` sur un site tiers ne
@@ -130,7 +166,7 @@ function logoutUrl(publicUrl?: string): string;
 | Variable            | Rôle                                                                 |
 | -------------------- | --------------------------------------------------------------------- |
 | `AUTH_INTERNAL_URL`  | Base URL par laquelle le serveur de l'application appelle `limperiam-auth` (ex. `http://limperiam-auth:3000`, résolution interne au réseau Docker). Requise par `fetchSession`, `fetchGroups`, `fetchApps` et `updatePseudo`. |
-| `AUTH_PUBLIC_URL`    | Base URL publique du service, utilisée pour construire les liens de connexion/déconnexion vus par le navigateur (ex. `https://auth.limperiam.com`). Requise par `loginUrl`, `logoutUrl` et `fetchApps` (résolution des URL d'icônes). |
+| `AUTH_PUBLIC_URL`    | Base URL publique du service, utilisée pour construire les liens de connexion/déconnexion vus par le navigateur (ex. `https://auth.limperiam.com`). Requise par `loginUrl`, `logoutUrl`, `fetchApps` (résolution des URL d'icônes) et `avatarUrl`. |
 
 Chaque fonction accepte aussi `authUrl` / `publicUrl` en option pour
 surcharger la variable d'environnement correspondante — utile pour les tests,
