@@ -1,6 +1,6 @@
 import { test, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { fetchSession, fetchGroups, fetchApps, fetchMembers, updatePseudo, loginUrl, logoutUrl, AuthUnavailableError }
+import { fetchSession, fetchGroups, fetchApps, fetchMembers, fetchDirectory, updatePseudo, loginUrl, logoutUrl, AuthUnavailableError }
   from '../src/index.ts';
 
 const realFetch = globalThis.fetch;
@@ -277,4 +277,39 @@ test('fetchMembers lève AuthUnavailableError sur 500, réseau coupé ou corps i
   await assert.rejects(() => fetchMembers('jeton', 'potorankerr'), AuthUnavailableError);
   stubFetch(() => new Response('{}', { status: 200 }));
   await assert.rejects(() => fetchMembers('jeton', 'potorankerr'), AuthUnavailableError);
+});
+
+// --- fetchDirectory --------------------------------------------------------
+
+test('fetchDirectory renvoie l\'annuaire avec les adresses, toutes apps confondues', async () => {
+  stubFetch(() => new Response(
+    '{"users":[{"userId":1,"email":"a@x.fr","pseudo":"Alice","avatarPath":"/avatars/1.jpg"}]}',
+    { status: 200 },
+  ));
+  assert.deepEqual(await fetchDirectory('jeton'), [
+    { userId: 1, email: 'a@x.fr', pseudo: 'Alice', avatarPath: '/avatars/1.jpg' },
+  ]);
+  assert.equal(calls[0].url, 'http://limperiam-auth:3000/api/admin/users');
+  assert.equal((calls[0].init?.headers as Record<string, string>).cookie, 'lim_session=jeton');
+});
+
+test('fetchDirectory filtre par app si demandé', async () => {
+  stubFetch(() => new Response('{"users":[]}', { status: 200 }));
+  await fetchDirectory('jeton', { app: 'convier' });
+  assert.equal(calls[0].url, 'http://limperiam-auth:3000/api/admin/users?app=convier');
+});
+
+test('fetchDirectory hors admin : null, pour le distinguer d\'un annuaire vide', async () => {
+  stubFetch(() => new Response('{}', { status: 403 }));
+  assert.equal(await fetchDirectory('jeton'), null);
+  stubFetch(() => new Response('{}', { status: 401 }));
+  assert.equal(await fetchDirectory('perime'), null);
+  assert.equal(await fetchDirectory(null), null);
+});
+
+test('fetchDirectory lève AuthUnavailableError sur 500 ou corps invalide', async () => {
+  stubFetch(() => new Response('boom', { status: 500 }));
+  await assert.rejects(() => fetchDirectory('jeton'), AuthUnavailableError);
+  stubFetch(() => new Response('{"rien":1}', { status: 200 }));
+  await assert.rejects(() => fetchDirectory('jeton'), AuthUnavailableError);
 });

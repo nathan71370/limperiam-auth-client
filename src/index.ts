@@ -245,6 +245,46 @@ export async function fetchMembers(
   }
 }
 
+export type DirectoryEntry = Member & { email: string };
+
+/**
+ * Annuaire des comptes actifs, **avec leurs adresses** : réservé aux admins.
+ * Sert à rapprocher les comptes qu'une application avait avant le SSO, qu'on
+ * ne peut reconnaître que par leur adresse. Sans `app`, tous les comptes
+ * actifs — y compris les admins, qui accèdent à tout sans être dans un groupe.
+ *
+ * - `null` sans jeton, ou si la session n'est pas (ou plus) admin : à
+ *   distinguer d'un annuaire vide.
+ * - `AuthUnavailableError` levée si le service ne répond pas ou répond mal.
+ */
+export async function fetchDirectory(
+  token: string | null | undefined,
+  opts?: { app?: string; authUrl?: string; timeoutMs?: number },
+): Promise<DirectoryEntry[] | null> {
+  if (!token) return null;
+  // Hors du try : voir le commentaire de `callAuth`.
+  const base = internalUrl(opts?.authUrl);
+  const query = opts?.app ? `?app=${encodeURIComponent(opts.app)}` : '';
+
+  let res: Response;
+  try {
+    res = await callAuth(base, `/api/admin/users${query}`, token, opts?.timeoutMs);
+  } catch (err) {
+    throw new AuthUnavailableError(err);
+  }
+
+  if (res.status === 401 || res.status === 403) return null;
+  if (!res.ok) throw new AuthUnavailableError(new Error(`HTTP ${res.status}`));
+
+  try {
+    const body = (await res.json()) as { users?: unknown };
+    if (!Array.isArray(body.users)) throw new Error('champ `users` absent');
+    return body.users as DirectoryEntry[];
+  } catch (err) {
+    throw new AuthUnavailableError(err);
+  }
+}
+
 export type AppRow = {
   slug: string;
   name: string;
